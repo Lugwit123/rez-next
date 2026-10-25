@@ -351,6 +351,15 @@ impl VersionConstraint {
             }
         }
 
+        // rez compares token lists as plain Python lists, so a version that is a prefix of
+        // the constraint is SMALLER, not equal. Returning Equal here made
+        // `<2.46.5.1` reject 2.46.5 (real rez accepts it — that range is what pydantic
+        // pins for pydantic_core). A longer version still compares at the constraint's
+        // depth, which is what makes `>=3` accept `3.11.0`.
+        if ver_parts.len() < depth {
+            return std::cmp::Ordering::Less;
+        }
+
         std::cmp::Ordering::Equal
     }
 

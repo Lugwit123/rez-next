@@ -24,12 +24,55 @@ impl PythonAstParser {
                         constant.value
                     ))),
                 },
-                _ => Err(RezCoreError::PackageParse(format!(
-                    "Expected constant value, got: {:?}",
-                    expr
-                ))),
+                _ => match self.render_literal(expr) {
+                    Some(s) => Ok(s),
+                    None => Err(RezCoreError::PackageParse(format!(
+                        "Expected constant value, got: {:?}",
+                        expr
+                    ))),
+                },
             },
         }
+    }
+
+    /// Render a literal (possibly nested) expression back to source-like text.
+    ///
+    /// Upstream rez accepts any Python value for fields like `help`; `rez-pip` writes
+    /// `help = [['Home Page', 'https://...']]`, which a string-only extractor rejects.
+    fn render_literal(&self, expr: &Expr) -> Option<String> {
+        match expr {
+            Expr::Constant(c) => match &c.value {
+                Constant::Str(s) => Some(format!("{:?}", s)),
+                Constant::Int(i) => Some(i.to_string()),
+                Constant::Float(f) => Some(f.to_string()),
+                Constant::Bool(b) => Some(if *b { "True" } else { "False" }.to_string()),
+                Constant::None => Some("None".to_string()),
+                _ => None,
+            },
+            Expr::List(l) => self.render_seq(&l.elts, "[", "]"),
+            Expr::Tuple(t) => self.render_seq(&t.elts, "(", ")"),
+            Expr::Set(s) => self.render_seq(&s.elts, "{", "}"),
+            Expr::Dict(d) => {
+                let mut parts = Vec::with_capacity(d.keys.len());
+                for (k, v) in d.keys.iter().zip(d.values.iter()) {
+                    let key = k
+                        .as_ref()
+                        .and_then(|k| self.render_literal(k))
+                        .unwrap_or_else(|| "None".into());
+                    parts.push(format!("{}: {}", key, self.render_literal(v)?));
+                }
+                Some(format!("{{{}}}", parts.join(", ")))
+            }
+            _ => None,
+        }
+    }
+
+    fn render_seq(&self, elts: &[Expr], open: &str, close: &str) -> Option<String> {
+        let mut parts = Vec::with_capacity(elts.len());
+        for e in elts {
+            parts.push(self.render_literal(e)?);
+        }
+        Some(format!("{}{}{}", open, parts.join(", "), close))
     }
 
     /// Extract an optional boolean value from an expression

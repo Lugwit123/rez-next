@@ -305,18 +305,19 @@ fn test_version_inf() {
     assert_eq!(ver.as_str(), "inf");
 }
 
-/// Test version comparison: trailing zeros implicit (rez semantics)
+/// Test version comparison: prefix rule (rez semantics)
 #[test]
-fn test_version_shorter_greater_than_longer() {
-    // Trailing zeros are implicit: 2 == 2.0.0
+fn test_version_prefix_rule() {
+    // rez does not fold trailing zeros: "2" < "2.0.0"
+    // (rez/tests/test_version.py:142-152 orders 2.1 before 2.1.0)
     let v1 = Version::parse("2").unwrap();
     let v2 = Version::parse("2.0.0").unwrap();
-    assert!(v1 == v2, "2 should equal 2.0.0 (trailing zeros implicit)");
+    assert!(v1 < v2, "2 should be less than 2.0.0 (prefix rule)");
 
-    // Shorter is greater when longer has alpha suffix (pre-release)
+    // A bare release is the shortest token list, so it sorts below labelled builds.
     let v3 = Version::parse("2").unwrap();
     let v4 = Version::parse("2.alpha").unwrap();
-    assert!(v3 > v4, "2 should be greater than 2.alpha (pre-release)");
+    assert!(v3 < v4, "2 should be less than 2.alpha (prefix rule)");
 }
 
 /// Test version equality
