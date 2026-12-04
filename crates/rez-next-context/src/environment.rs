@@ -320,6 +320,58 @@ impl EnvironmentManager {
     }
 
     /// Convert one package command phase into environment definitions.
+    /// Evaluate a `commands()` body that is real Python (marked by the package parser)
+    /// through the python backend, and turn its recorded operations into definitions.
+    fn python_commands_effects(
+        &self,
+        package: &Package,
+        body: &str,
+        package_root: &str,
+        priority: i32,
+    ) -> Result<(Vec<EnvVarDefinition>, Vec<RexAction>), RezCoreError> {
+        use crate::python_commands::PyEnvOp;
+
+        let ops = crate::python_commands::eval_commands_block(
+            body,
+            package_root,
+            &package.name,
+            package.version.as_ref().map(|version| version.as_str()),
+        )?;
+
+        let separator = if cfg!(windows) { ";" } else { ":" };
+        let mut definitions = Vec::new();
+        let mut shell_actions = Vec::new();
+
+        for op in ops {
+            let (name, operation) = match op {
+                PyEnvOp::Set { name, value } => (name, EnvOperation::Set(value)),
+                PyEnvOp::Unset { name } => (name, EnvOperation::Unset),
+                PyEnvOp::Prepend { name, value } => {
+                    (name, EnvOperation::Prepend(value, separator.to_string()))
+                }
+                PyEnvOp::Append { name, value } => {
+                    (name, EnvOperation::Append(value, separator.to_string()))
+                }
+                PyEnvOp::SetIfEmpty { name, value } => (name, EnvOperation::SetIfEmpty(value)),
+                PyEnvOp::Alias { name, value } => {
+                    shell_actions.push(RexAction {
+                        action_type: RexActionType::Alias { name, value },
+                        source_package: Some(package.name.clone()),
+                    });
+                    continue;
+                }
+            };
+            definitions.push(EnvVarDefinition {
+                name,
+                operation,
+                source_package: Some(package.name.clone()),
+                priority,
+            });
+        }
+
+        Ok((definitions, shell_actions))
+    }
+
     fn rex_effects(
         &self,
         package: &Package,
@@ -332,6 +384,15 @@ impl EnvironmentManager {
         let mut definitions = Vec::new();
         let mut shell_actions = Vec::new();
         let package_root = Self::package_root(package);
+
+        // Bodies the static rex reader could not understand are marked by the package parser
+        // and have to be evaluated by a real Python interpreter - studio packages do
+        // `import os`, read `os.environ`, branch on it and even write files, which no static
+        // reader can reproduce (`l_notepad_server` does `getenv("Lugwit_deploy")`).
+        if let Some(python_body) = commands.strip_prefix(rez_next_package::PY_COMMANDS_MARKER) {
+            return self.python_commands_effects(package, python_body, &package_root, priority);
+        }
+
         let mut executor = RexExecutor::new();
 
         // Set context variables for this package
