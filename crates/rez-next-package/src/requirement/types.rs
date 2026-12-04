@@ -17,6 +17,20 @@ pub struct Requirement {
     /// Whether this is a weak requirement (optional)
     pub weak: bool,
 
+    /// Whether this is an **optional** requirement: resolve and install it when possible, but a
+    /// package that cannot be satisfied must not fail the solve (`?pkg-1.0`).
+    ///
+    /// Distinct from [`Self::weak`]: `weak` (`~pkg`) *never introduces* the package - it only
+    /// constrains one that another requirement already pulled in. `optional` is the opposite
+    /// direction - try to install it, and stay quiet when the spec cannot be met.
+    ///
+    /// Motivation (2026-12-03): `watchfiles` is a compiled extension published only for
+    /// `python-3.12`. A hard dependency pins every environment to the 3.12 line, and `weak`
+    /// drops it even where it *would* resolve, so neither spelling could express "use the Rust
+    /// watcher when the interpreter supports it, fall back to watchdog otherwise".
+    #[serde(default)]
+    pub optional: bool,
+
     /// Whether matching package versions must be excluded from the solve.
     #[serde(default)]
     pub conflict: bool,
@@ -95,6 +109,7 @@ impl Requirement {
             name,
             version_constraint: None,
             weak: false,
+            optional: false,
             conflict: false,
             platform_conditions: Vec::new(),
             env_conditions: Vec::new(),
@@ -109,6 +124,7 @@ impl Requirement {
             name,
             version_constraint: Some(constraint),
             weak: false,
+            optional: false,
             conflict: false,
             platform_conditions: Vec::new(),
             env_conditions: Vec::new(),
@@ -123,6 +139,22 @@ impl Requirement {
             name,
             version_constraint: None,
             weak: true,
+            optional: false,
+            conflict: false,
+            platform_conditions: Vec::new(),
+            env_conditions: Vec::new(),
+            conditional_expression: None,
+            namespace: None,
+        }
+    }
+
+    /// Create an optional requirement (`?pkg`): install it when it resolves, skip it when not.
+    pub fn optional(name: String) -> Self {
+        Self {
+            name,
+            version_constraint: None,
+            weak: false,
+            optional: true,
             conflict: false,
             platform_conditions: Vec::new(),
             env_conditions: Vec::new(),
@@ -349,6 +381,15 @@ impl VersionConstraint {
                     ord => return ord,
                 }
             }
+        }
+
+        // rez compares token lists as plain Python lists, so a version that is a prefix of
+        // the constraint is SMALLER, not equal. Returning Equal here made
+        // `<2.46.5.1` reject 2.46.5 (real rez accepts it — that range is what pydantic
+        // pins for pydantic_core). A longer version still compares at the constraint's
+        // depth, which is what makes `>=3` accept `3.11.0`.
+        if ver_parts.len() < depth {
+            return std::cmp::Ordering::Less;
         }
 
         std::cmp::Ordering::Equal

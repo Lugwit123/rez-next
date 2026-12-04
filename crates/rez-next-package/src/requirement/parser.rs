@@ -41,6 +41,15 @@ impl RequirementParser {
             (s, false)
         };
 
+        // Optional requirement (`?pkg`): install it when it resolves, skip it when it does not.
+        // Not the same as `~pkg` (weak): weak never introduces the package, optional tries to.
+        // A `?` cannot combine with the other prefixes - `!?pkg` / `~?pkg` have no meaning.
+        let (s, optional) = if !conflict && !weak && let Some(stripped) = s.strip_prefix('?') {
+            (stripped, true)
+        } else {
+            (s, false)
+        };
+
         let (s, namespace) = if let Some(captures) = self.patterns.namespace.captures(s) {
             let namespace = captures.get(1).unwrap().as_str().to_string();
             let rest = captures.get(2).unwrap().as_str();
@@ -56,6 +65,7 @@ impl RequirementParser {
             name,
             version_constraint,
             weak,
+            optional,
             conflict,
             platform_conditions,
             env_conditions,
@@ -183,6 +193,21 @@ impl RequirementParser {
             return Ok((name, Some(VersionConstraint::Wildcard(pattern))));
         }
 
+        // rez OR-range (pip emits these verbatim on every converted package):
+        //   "urllib3-1.25.4+<2.2.0|2.2.0.1+<3"      (pip: >=1.25.4,<2.2.0 or >=2.2.0.1,<3)
+        //   "ecdsa<0.15|0.15.1+"
+        //   "rsa-4.0+<4.1.1|4.1.1.1+<4.4|4.4.1+<5.0"
+        // Before this, nothing below could parse the spec, so the function fell through to
+        // `Ok((s.to_string(), None))` -- the family became the WHOLE requirement text, and
+        // the solver reported "Strict mode: failed to satisfy requirements: <the string>"
+        // while python rez resolved the same shelf fine (2026-11-14, bug report).
+        if s.contains('|')
+            && let Some((name, spec)) = split_family_and_spec(s)
+            && let Some(constraint) = Self::parse_alternatives(spec)
+        {
+            return Ok((name.to_string(), Some(constraint)));
+        }
+
         if s.contains(',')
             && let Some(captures) = self.patterns.basic_version.captures(s)
         {
@@ -247,15 +272,65 @@ impl RequirementParser {
     ) -> Result<VersionConstraint, String> {
         let parts: Vec<&str> = constraints_str.split(',').collect();
         if parts.len() == 1 {
-            return self.parse_single_constraint(parts[0]);
+            return Self::parse_single_constraint(parts[0]);
         }
 
         let mut constraints = Vec::new();
         for part in parts {
-            constraints.push(self.parse_single_constraint(part.trim())?);
+            // A comma part may itself be an OR group: ">=1.0,<2.0|>=3.0"
+            let part = part.trim();
+            if part.contains('|') {
+                let alt = Self::parse_alternatives(part)
+                    .ok_or_else(|| format!("Invalid version constraint: {part}"))?;
+                constraints.push(alt);
+            } else {
+                constraints.push(Self::parse_single_constraint(part)?);
+            }
         }
 
         Ok(VersionConstraint::Multiple(constraints))
+    }
+
+    /// Parse a rez version spec that may be a `|`-separated union.
+    ///
+    /// Each alternative is either operator-prefixed (`<0.15`, `>=1.25.4`) or a rez spec
+    /// (`0.15.1+`, `4.4.1+<5.0`, `1.0..2.0`). Returns `None` when any part fails to parse
+    /// so the caller can try another interpretation.
+    fn parse_alternatives(spec: &str) -> Option<VersionConstraint> {
+        let parts: Vec<&str> = spec
+            .split('|')
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.is_empty() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(parts.len());
+        for part in parts {
+            out.push(Self::parse_spec_part(part)?);
+        }
+        if out.len() == 1 {
+            out.pop()
+        } else {
+            Some(VersionConstraint::Alternative(out))
+        }
+    }
+
+    /// One alternative of an OR range: operator form (`<2.2.0`) or rez form (`2.2.0.1+<3`).
+    fn parse_spec_part(part: &str) -> Option<VersionConstraint> {
+        let p = part.trim();
+        if p.is_empty() {
+            return None;
+        }
+        if p.starts_with('<')
+            || p.starts_with('>')
+            || p.starts_with('=')
+            || p.starts_with('!')
+            || p.starts_with('~')
+        {
+            return Self::parse_single_constraint(p).ok();
+        }
+        Self::parse_rez_version_spec(p)
     }
 
     /// Parse rez-native version spec attached after the '-' separator.
@@ -305,7 +380,7 @@ impl RequirementParser {
     }
 
     /// Parse a single version constraint
-    fn parse_single_constraint(&self, constraint_str: &str) -> Result<VersionConstraint, String> {
+    fn parse_single_constraint(constraint_str: &str) -> Result<VersionConstraint, String> {
         let constraint_str = constraint_str.trim();
         let version_pattern = Regex::new(r"^(==|>=|<=|>|<|~=)(.+)$").unwrap();
 
@@ -328,6 +403,40 @@ impl RequirementParser {
             Err(format!("Invalid version constraint: {}", constraint_str))
         }
     }
+}
+
+/// Split an OR-range requirement into `(family, version_spec)`.
+///
+/// Two spellings show up in real shelves:
+///   `ecdsa<0.15|0.15.1+`                -> ("ecdsa",   "<0.15|0.15.1+")
+///   `urllib3-1.25.4+<2.2.0|2.2.0.1+<3`  -> ("urllib3", "1.25.4+<2.2.0|2.2.0.1+<3")
+///
+/// The family is whatever precedes the first operator, unless that prefix is not a plain
+/// family token (pip's dash form has `+` in the prefix, which `is_name` rejects).
+fn split_family_and_spec(s: &str) -> Option<(&str, &str)> {
+    let is_name = |t: &str| {
+        !t.is_empty()
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
+    };
+
+    if let Some(pos) = s.find(|c| matches!(c, '<' | '>' | '=' | '!')) {
+        let name = &s[..pos];
+        if is_name(name) {
+            return Some((name, &s[pos..]));
+        }
+    }
+
+    for (idx, ch) in s.char_indices() {
+        if ch == '-' {
+            let name = &s[..idx];
+            let spec = &s[idx + 1..];
+            if is_name(name) && spec.contains('|') {
+                return Some((name, spec));
+            }
+        }
+    }
+    None
 }
 
 impl RequirementPatterns {

@@ -10,6 +10,8 @@ impl fmt::Display for Requirement {
             write!(f, "!")?;
         } else if self.weak {
             write!(f, "~")?;
+        } else if self.optional {
+            write!(f, "?")?;
         }
         if let Some(ref namespace) = self.namespace {
             write!(f, "{}::", namespace)?;
