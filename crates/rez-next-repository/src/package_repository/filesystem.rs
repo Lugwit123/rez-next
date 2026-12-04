@@ -282,7 +282,15 @@ impl PackageRepository for FilesystemPackageRepository {
                 // A definition that exists but cannot be loaded is an error, not an
                 // empty package: callers rely on `find_packages` failing closed so a
                 // broken definition is never silently reported as "no packages".
-                let mut pkg = match ["package.py", "package.yaml", "package.yml", "package.json"]
+                //
+                // package.json is NOT a rez definition. Real repositories are often
+                // application checkouts (`node` projects, VS Code extensions) whose
+                // `package.json` describes something else entirely, and treating it as a
+                // package definition made `search`/`depends`/`status` abort the whole
+                // enumeration with `unknown field `publisher``. Python rez only reads
+                // package.py / package.yaml, and so does the rest of this crate
+                // (`REZ_PACKAGE_FILENAMES`).
+                let mut pkg = match ["package.py", "package.yaml", "package.yml"]
                     .iter()
                     .map(|name| path.join(name))
                     .find(|candidate| candidate.is_file())
