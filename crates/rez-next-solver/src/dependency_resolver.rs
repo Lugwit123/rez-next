@@ -6,7 +6,7 @@ use rez_next_common::RezCoreError;
 use rez_next_package::{Package, PackageInstallLayout, Requirement, VersionConstraint};
 use rez_next_repository::simple_repository::RepositoryManager;
 use rez_next_version::{Version, VersionRange};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -313,17 +313,21 @@ impl DependencyResolver {
         };
 
         let failed_requirements = std::mem::take(&mut resolution_state.failed_requirements);
-        let mut failed = Vec::new();
-        for requirement in failed_requirements {
-            if resolution_state.is_requirement_active(&requirement)
-                && resolution_state
-                    .find_satisfying_package(&requirement)
-                    .is_none()
-                && !failed.contains(&requirement)
-            {
-                failed.push(requirement);
-            }
-        }
+        let mut failed: Vec<_> = failed_requirements
+            .into_iter()
+            .filter(|requirement| {
+                resolution_state.is_requirement_active(requirement)
+                    && resolution_state
+                        .find_satisfying_package(requirement)
+                        .is_none()
+            })
+            .collect();
+
+        // Every variant that fails to resolve records the same requirement again, so a
+        // package with many variants repeats it dozens of times in the error string. The
+        // caller wants the set of unsatisfied requirements, not the attempt log.
+        let mut seen: HashSet<String> = HashSet::new();
+        failed.retain(|requirement| seen.insert(requirement.to_string()));
 
         // Strict mode: any unsatisfied requirement is a hard error
         if self.config.strict_mode && !failed.is_empty() {
@@ -380,6 +384,12 @@ impl DependencyResolver {
                 .any(|resolved| resolved.package.name == requirement.name);
 
             if candidates.is_empty() {
+                // Optional requirements are allowed to find nothing: `?watchfiles` on a python
+                // the extension has no wheel for must not fail the whole solve, otherwise the
+                // environment cannot be built at all. Everything else stays a hard failure.
+                if requirement.optional {
+                    continue;
+                }
                 state.failed_requirements.push(requirement.clone());
                 continue;
             }
@@ -449,6 +459,11 @@ impl DependencyResolver {
             }
 
             if !resolved {
+                // Optional: candidates exist but none of their variants fit this environment
+                // (the `python-3.12`-only wheel problem). Same rule as "no candidates" above.
+                if requirement.optional {
+                    continue;
+                }
                 state.failed_requirements.push(requirement);
             }
         }
@@ -796,7 +811,7 @@ impl DependencyResolver {
                 .resolved_packages
                 .iter()
                 .find(|resolved| resolved.package.name == requirement.name);
-            if let Some(version) = resolved.and_then(|resolved| resolved.package.version.as_ref()) {
+if let Some(version) = resolved.and_then(|resolved| resolved.package.version.as_ref()) {
                 let satisfies = requirement.is_satisfied_by(version);
                 if conflict || satisfies {
                     return conflict != satisfies;
