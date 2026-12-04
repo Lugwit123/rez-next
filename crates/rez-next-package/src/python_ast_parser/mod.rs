@@ -7,6 +7,7 @@
 //! - `commands`: Rex DSL command parsing (`process_commands_function` etc.)
 
 mod commands;
+mod early;
 mod eval;
 mod extract;
 mod metadata;
@@ -24,6 +25,9 @@ use types::{PackageData, ParsingContext};
 pub struct PythonAstParser {
     /// Context for tracking variables and imports during parsing
     pub(crate) context: ParsingContext,
+    /// Original package.py source, used to keep `commands()` bodies we cannot
+    /// interpret statically (they are arbitrary Python and get evaluated later).
+    pub(crate) source: String,
 }
 
 impl PythonAstParser {
@@ -31,6 +35,7 @@ impl PythonAstParser {
     pub fn new() -> Self {
         Self {
             context: ParsingContext::default(),
+            source: String::new(),
         }
     }
 
@@ -42,6 +47,7 @@ impl PythonAstParser {
 
     /// Parse a package.py file with context tracking
     fn parse_package_py_with_context(&mut self, content: &str) -> Result<Package, RezCoreError> {
+        self.source = content.to_string();
         let ast = Suite::parse(content, "package.py")
             .map_err(|e| RezCoreError::PackageParse(format!("Python syntax error: {}", e)))?;
 
@@ -148,23 +154,59 @@ impl PythonAstParser {
     ) -> Result<(), RezCoreError> {
         match func_def.name.as_str() {
             "commands" => {
-                self.process_commands_function(&func_def.body, package_data)?;
+                if self
+                    .process_commands_function(&func_def.body, package_data)
+                    .is_err()
+                {
+                    self.store_raw_function("commands", &mut package_data.commands_function);
+                }
             }
             "pre_commands" => {
                 if !Self::function_has_decorator(func_def, "include") {
-                    self.process_pre_commands_function(&func_def.body, package_data)?;
+                    if self
+                        .process_pre_commands_function(&func_def.body, package_data)
+                        .is_err()
+                    {
+                        self.store_raw_function("pre_commands", &mut package_data.pre_commands);
+                    }
                 }
             }
             "post_commands" => {
-                self.process_post_commands_function(&func_def.body, package_data)?;
+                if self
+                    .process_post_commands_function(&func_def.body, package_data)
+                    .is_err()
+                {
+                    self.store_raw_function("post_commands", &mut package_data.post_commands);
+                }
             }
             "pre_test_commands" => {
-                self.process_pre_test_commands_function(&func_def.body, package_data)?;
+                if self
+                    .process_pre_test_commands_function(&func_def.body, package_data)
+                    .is_err()
+                {
+                    self.store_raw_function(
+                        "pre_test_commands",
+                        &mut package_data.pre_test_commands,
+                    );
+                }
             }
             "requires" => {
-                self.process_late_requires_function(func_def, package_data)?;
+                // `@early() requires()` is pre-bound with real Python; `@late()` keeps the
+                // interpreter-free evaluator upstream already ships.
+                if Self::function_has_decorator(func_def, "early") {
+                    self.process_early_function(func_def, package_data)?;
+                } else {
+                    self.process_late_requires_function(func_def, package_data)?;
+                }
             }
             _ => {
+                // `@early()` / `@late()`: rez evaluates these with real Python, which is
+                // how studio packages compute `requires` from `os.environ` or from
+                // `this.<module var>`. Evaluate the body with the bundled interpreter
+                // instead of rejecting the package.
+                if is_early_bound(func_def) {
+                    return self.process_early_function(func_def, package_data);
+                }
                 return Err(RezCoreError::PackageParse(format!(
                     "Unsupported package.py function: {}",
                     func_def.name
@@ -172,6 +214,26 @@ impl PythonAstParser {
             }
         }
         Ok(())
+    }
+
+/// Evaluate an `@early()` / `@late()` function and store its value on the package.
+    fn process_early_function(
+        &mut self,
+        func_def: &rustpython_ast::StmtFunctionDef,
+        package_data: &mut PackageData,
+    ) -> Result<(), RezCoreError> {
+        let name = func_def.name.as_str();
+        if !early::EARLY_FIELDS.contains(&name) {
+            return Err(RezCoreError::PackageParse(format!(
+                "Unsupported @early() field: {name} (rez only pre-binds {})",
+                early::EARLY_FIELDS.join(", ")
+            )));
+        }
+        let source = self.raw_function_source(name).ok_or_else(|| {
+            RezCoreError::PackageParse(format!("cannot read the source of @early() {name}()"))
+        })?;
+        let value = early::eval_early_function(&self.context, name, &source)?;
+        apply_early_value(name, &value, package_data)
     }
 
     fn function_has_decorator(
@@ -185,6 +247,40 @@ impl PythonAstParser {
                     if matches!(&*call.func, Expr::Name(name) if name.id.as_str() == decorator_name)
             )
         })
+    }
+
+    /// Keep the verbatim `def <name>(...):` block, marked so the environment layer
+    /// knows it has to be evaluated by a Python interpreter instead of the rex parser.
+    ///
+    /// Studio package commands routinely do `import os`, read `os.environ`, branch on
+    /// it and even write files (Lugwit_Module writes a PYTHONSTARTUP script), which no
+    /// static rex reader can reproduce.
+    fn store_raw_function(&self, name: &str, target: &mut Option<String>) {
+        if let Some(source) = self.raw_function_source(name) {
+            *target = Some(format!("{}{}", crate::PY_COMMANDS_MARKER, source));
+        }
+    }
+
+    fn raw_function_source(&self, name: &str) -> Option<String> {
+        let needle = format!("def {}(", name);
+        let mut lines = self
+            .source
+            .lines()
+            .skip_while(|line| !line.trim_start().starts_with(&needle));
+
+        let mut out = String::new();
+        out.push_str(lines.next()?);
+
+        for line in lines {
+            let blank = line.trim().is_empty();
+            // The body is indented; a non-blank line at column 0 ends the block.
+            if !blank && !line.starts_with(' ') && !line.starts_with('\t') {
+                break;
+            }
+            out.push('\n');
+            out.push_str(line);
+        }
+        Some(out)
     }
 
     /// Process conditional statements
@@ -468,6 +564,86 @@ impl PythonAstParser {
     }
 }
 
+/// `@early()` / `@late()`, with or without the call parentheses.
+fn is_early_bound(func_def: &rustpython_ast::StmtFunctionDef) -> bool {
+    func_def.decorator_list.iter().any(|decorator| {
+        let name = match decorator {
+            Expr::Name(name) => name.id.as_str(),
+            Expr::Call(call) => match call.func.as_ref() {
+                Expr::Name(name) => name.id.as_str(),
+                _ => return false,
+            },
+            _ => return false,
+        };
+        name == "early" || name == "late"
+    })
+}
+
+/// Store the value returned by an `@early()` function on the package definition.
+fn apply_early_value(
+    field: &str,
+    value: &types::PythonValue,
+    package_data: &mut PackageData,
+) -> Result<(), RezCoreError> {
+    let text = |value: &types::PythonValue| match value {
+        types::PythonValue::String(text) => Ok(text.clone()),
+        types::PythonValue::None => Ok(String::new()),
+        other => Err(RezCoreError::PackageParse(format!(
+            "@early() {field}() must return a string, got {other:?}"
+        ))),
+    };
+    let flag = |value: &types::PythonValue| match value {
+        types::PythonValue::Boolean(flag) => Ok(*flag),
+        types::PythonValue::Integer(number) => Ok(*number != 0),
+        other => Err(RezCoreError::PackageParse(format!(
+            "@early() {field}() must return a bool, got {other:?}"
+        ))),
+    };
+
+    match field {
+        "requires" => package_data.requires = early::as_string_list(value, field)?,
+        "build_requires" => package_data.build_requires = early::as_string_list(value, field)?,
+        "private_build_requires" => {
+            package_data.private_build_requires = early::as_string_list(value, field)?
+        }
+        "tools" => package_data.tools = early::as_string_list(value, field)?,
+        "plugin_for" => package_data.plugin_for = early::as_string_list(value, field)?,
+        "variants" => {
+            let rows = match value {
+                types::PythonValue::List(rows) => rows,
+                types::PythonValue::None => {
+                    package_data.variants.clear();
+                    return Ok(());
+                }
+                other => {
+                    return Err(RezCoreError::PackageParse(format!(
+                        "@early() variants() must return a list of lists, got {other:?}"
+                    )))
+                }
+            };
+            let mut parsed: Vec<Vec<String>> = Vec::with_capacity(rows.len());
+            for row in rows {
+                parsed.push(early::as_string_list(row, field)?);
+            }
+            package_data.variants = parsed;
+        }
+        "version" => package_data.version = Some(text(value)?),
+        "help" => package_data.help = Some(text(value)?),
+        "description" => package_data.description = Some(text(value)?),
+        "base" => package_data.base = Some(text(value)?),
+        "relocatable" => package_data.relocatable = Some(flag(value)?),
+        "cachable" => package_data.cachable = Some(flag(value)?),
+        "hashed_variants" => package_data.hashed_variants = Some(flag(value)?),
+        "has_plugins" => package_data.has_plugins = Some(flag(value)?),
+        other => {
+            return Err(RezCoreError::PackageParse(format!(
+                "Unsupported @early() field: {other}"
+            )))
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -729,8 +905,10 @@ version = load_version()
     }
 
     #[test]
-    fn test_unknown_command_is_rejected() {
-        let error = PythonAstParser::parse_package_py(
+    fn test_unknown_command_falls_back_to_the_python_backend() {
+        // a commands() body the rex reader cannot express is kept verbatim and
+        // evaluated by the bundled interpreter instead of failing the package.
+        let package = PythonAstParser::parse_package_py(
             r#"
 name = "test_package"
 version = "1.0.0"
@@ -738,11 +916,15 @@ def commands():
     env.PATH.extend("/unsupported")
 "#,
         )
-        .expect_err("unsupported commands must not disappear from the environment");
+        .expect("unsupported rex must fall back to the python backend");
 
+        let raw = package
+            .commands_function
+            .as_deref()
+            .expect("raw function must be stored");
         assert!(
-            error.to_string().contains("Unsupported command statement"),
-            "unexpected error: {error}"
+            raw.contains("env.PATH.extend"),
+            "raw body must survive: {raw}"
         );
     }
 
@@ -770,21 +952,68 @@ def pre_commands():
     }
 
     #[test]
-    fn test_dynamic_metadata_function_is_rejected() {
+    fn test_early_bound_version_is_evaluated_with_python() {
+        let package = PythonAstParser::parse_package_py(
+            r#"
+import os
+
+name = "test_package"
+
+@early()
+def version():
+    return os.environ.get("LUGWIT_TEST_EARLY_VERSION", "2.5.1")
+"#,
+        )
+        .expect("rez evaluates @early() version with real Python");
+
+        assert_eq!(
+            package.version.map(|v| v.to_string()),
+            Some("2.5.1".to_string())
+        );
+    }
+
+    #[test]
+    fn test_early_bound_requires_is_evaluated_with_python() {
+        let package = PythonAstParser::parse_package_py(
+            r#"
+_light = ["psutil-7.2.2"]
+_heavy = ["watchdog-6.0.0"]
+
+name = "test_package"
+version = "1.0.0"
+
+@early()
+def requires():
+    return this._light + this._heavy
+"#,
+        )
+        .expect("rez evaluates @early() requires with real Python");
+
+        assert_eq!(
+            package.requires,
+            vec!["psutil-7.2.2".to_string(), "watchdog-6.0.0".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_plain_helper_function_is_still_rejected() {
         let error = PythonAstParser::parse_package_py(
             r#"
 name = "test_package"
-@early()
-def version():
-    return "1.0.0"
+version = "1.0.0"
+
+def helper():
+    return ["psutil"]
+
+requires = helper()
 "#,
         )
-        .expect_err("dynamic metadata functions require Python execution");
+        .expect_err("only @early()/@late() functions are pre-bound");
 
         assert!(
             error
                 .to_string()
-                .contains("Unsupported package.py function"),
+                .contains("Unsupported package.py function: helper"),
             "unexpected error: {error}"
         );
     }

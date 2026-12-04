@@ -22,6 +22,10 @@ pub mod package_order; // Package ordering strategies
 pub mod package_py_utils; // Utility functions for package.py files
 pub mod package_remove; // Package remove operations (rez.package_remove)
 pub mod python_ast_parser;
+
+/// Prefix marking a `commands`/`pre_commands`/... body that the static rex parser
+/// could not interpret and that must be evaluated by a real Python interpreter.
+pub const PY_COMMANDS_MARKER: &str = "#!rez-next-py\n";
 pub mod serialization; // Always available for CLI usage
 
 pub use developer_package::*; // Developer package support
