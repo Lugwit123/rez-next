@@ -105,6 +105,41 @@ impl RexParser {
         }
     }
 
+    /// Parse `alias(name, value)` tolerating the other quote character inside either
+    /// argument. Studio packages routinely embed a shell command that itself contains
+    /// double quotes, e.g. `alias('svc', 'cmd /c "set X=1 && python -m pkg"')`.
+    fn parse_alias_call(line: &str) -> Option<(String, String)> {
+        let body = line.strip_prefix("alias")?.trim_start();
+        let body = body.strip_prefix('(')?;
+        let body = body.strip_suffix(')')?;
+
+        let mut args: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut quote: Option<char> = None;
+
+        for ch in body.chars() {
+            match quote {
+                Some(q) if ch == q => quote = None,
+                Some(_) => cur.push(ch),
+                None => match ch {
+                    '\'' | '"' => quote = Some(ch),
+                    ',' => {
+                        args.push(cur.trim().to_string());
+                        cur.clear();
+                    }
+                    _ => cur.push(ch),
+                },
+            }
+        }
+        args.push(cur.trim().to_string());
+
+        if args.len() == 2 {
+            Some((args.remove(0), args.remove(0)))
+        } else {
+            None
+        }
+    }
+
     /// Parse a commands string into a list of RexActions
     pub fn parse(&self, commands: &str) -> Result<Vec<RexAction>, RezCoreError> {
         let mut actions = Vec::new();
@@ -173,6 +208,13 @@ impl RexParser {
                         name: caps[1].to_string(),
                         value: caps[2].to_string(),
                     },
+                    source_package: None,
+                });
+            } else if let Some((name, value)) = Self::parse_alias_call(line) {
+                // alias('name', 'cmd /c "set X=1 && ..."') — the value legitimately
+                // contains the other quote character, which alias_re cannot match.
+                actions.push(RexAction {
+                    action_type: RexActionType::Alias { name, value },
                     source_package: None,
                 });
             } else if let Some(caps) = self.command_re.captures(line) {

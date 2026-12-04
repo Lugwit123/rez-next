@@ -59,6 +59,45 @@ fn test_cmd_quotes_environment_values_with_metacharacters() {
 }
 
 #[test]
+fn test_cmd_script_skips_drive_cwd_pseudo_vars() {
+    // cmd exports `=E:=E:\work` style entries; emitting `SET "=E:=..."` is a syntax error.
+    let mut env = RexEnvironment::new();
+    env.vars
+        .insert("=E:".to_string(), "E:\\work".to_string());
+    env.vars
+        .insert("MY_ROOT".to_string(), "E:\\work".to_string());
+
+    let script = generate_shell_script(&env, &ShellType::Cmd);
+
+    assert!(!script.contains("=E:="), "{script}");
+    assert!(script.contains("SET \"MY_ROOT=E:\\work\""), "{script}");
+}
+
+#[test]
+fn test_cmd_script_skips_oversized_lines() {
+    // cmd.exe crashes (0xC0000409 / 0xC0000005, no message) when a batch line passes
+    // ~8191 chars; the variable itself still reaches the child through Command::envs(),
+    // so the SET line is dropped instead of killing the whole run.
+    let mut env = RexEnvironment::new();
+    env.vars
+        .insert("BIG_PYTHONPATH".to_string(), "x".repeat(9000));
+    env.vars
+        .insert("MY_ROOT".to_string(), "E:\\work".to_string());
+
+    let script = generate_shell_script(&env, &ShellType::Cmd);
+
+    assert!(
+        !script.contains("BIG_PYTHONPATH=x"),
+        "oversized SET leaked into script: {script}"
+    );
+    assert!(
+        script.contains("skipped oversized var: BIG_PYTHONPATH"),
+        "{script}"
+    );
+    assert!(script.contains("SET \"MY_ROOT=E:\\work\""), "{script}");
+}
+
+#[test]
 fn test_shell_type_from_str() {
     assert_eq!(ShellType::parse("bash"), Some(ShellType::Bash));
     assert_eq!(ShellType::parse("zsh"), Some(ShellType::Zsh));

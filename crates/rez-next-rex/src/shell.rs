@@ -167,7 +167,22 @@ fn generate_cmd_script(env: &RexEnvironment) -> String {
 
     let mut vars: Vec<_> = env.vars.iter().collect();
     vars.sort_by_key(|(k, _)| k.as_str());
+    // ⚠ cmd.exe 的单行上限约 8191 字符，超了**直接崩进程**（实测 8200 → 0xC0000409、
+    // 20000 → 0xC0000005），不是报错。写不下的变量不再写进脚本：脚本外面已经用
+    // `Command::envs()` 把整份环境传给了 cmd，子进程照样拿得到。
+    // 典型触发：远端长路径货架把 PYTHONPATH 顶到 8.7KB。
+    const CMD_LINE_BUDGET: usize = 8000;
     for (key, value) in &vars {
+        // cmd keeps a per-drive current-directory pseudo variable in the environment
+        // (`=E:=E:\work`). `SET "=E:=..."` is a cmd syntax error, and python rez never
+        // propagates these either - skip anything that is not a legal variable name.
+        if key.is_empty() || key.starts_with('=') {
+            continue;
+        }
+        if key.len() + value.len() + 8 > CMD_LINE_BUDGET {
+            lines.push(format!("REM skipped oversized var: {}", key));
+            continue;
+        }
         lines.push(format!("SET \"{}={}\"", key, value));
     }
 
