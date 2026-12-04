@@ -917,7 +917,6 @@ mod tests {
     }
 
     #[test]
-<<<<<<< ours
     fn test_nested_python_family_variants_converge_without_stale_failures() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let tmp = tempfile::TempDir::new().unwrap();
@@ -988,15 +987,6 @@ mod tests {
                 "url_client-1",
             ],
         );
-=======
-    fn test_failed_requirements_are_reported_once_each() {
-        // Two packages depending on the same missing package: the requirement is recorded
-        // once per attempt, so it used to appear twice in both the list and the error.
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let tmp = tempfile::TempDir::new().unwrap();
-        write_package(tmp.path(), "left", "1.0.0", &["missing_dep"]);
-        write_package(tmp.path(), "right", "1.0.0", &["missing_dep"]);
->>>>>>> theirs
 
         let mut manager = RepositoryManager::new();
         manager.add_repository(Box::new(SimpleRepository::new(
@@ -1011,8 +1001,7 @@ mod tests {
             },
         );
 
-<<<<<<< ours
-        let result = rt
+let result = rt
             .block_on(resolver.resolve(vec![
                 "application-4.5.5".parse().unwrap(),
                 "launcher-0".parse().unwrap(),
@@ -1071,7 +1060,31 @@ mod tests {
             ]))
             .expect_err("the shared dependency is unavailable");
         assert_eq!(error.to_string().matches("shared_missing-1").count(), 1);
-=======
+    }
+
+    #[test]
+    fn test_failed_requirements_are_reported_once_each() {
+        // Two packages depending on the same missing package: the requirement is recorded
+        // once per attempt, so it appears twice in both the list and the error without the
+        // dedupe (first occurrence wins).
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        write_package(tmp.path(), "left", "1.0.0", &["missing_dep"]);
+        write_package(tmp.path(), "right", "1.0.0", &["missing_dep"]);
+
+        let mut manager = RepositoryManager::new();
+        manager.add_repository(Box::new(SimpleRepository::new(
+            tmp.path(),
+            "test".to_string(),
+        )));
+        let mut resolver = DependencyResolver::new(
+            Arc::new(manager),
+            SolverConfig {
+                strict_mode: true,
+                ..SolverConfig::default()
+            },
+        );
+
         let err = rt
             .block_on(resolver.resolve(vec![
                 Requirement::new("left".to_string()),
@@ -1085,6 +1098,5 @@ mod tests {
             1,
             "the unsatisfied requirement must be listed once, got: '{msg}'"
         );
->>>>>>> theirs
     }
 }
