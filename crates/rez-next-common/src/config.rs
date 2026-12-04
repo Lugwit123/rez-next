@@ -714,10 +714,15 @@ impl RezCoreConfig {
                 Ok(())
             }
             other => {
-                eprintln!(
-                    "rez-next: ignoring unknown config key {other:?} \
-                     (not in the key registry)"
-                );
+                // Deliberately silent, like upstream rez: its env override only ever
+                // touches keys in the config schema, everything else is ignored without
+                // a word. A `REZ_<KEY>` variable is NOT necessarily a config override -
+                // an activated rez environment exports one per resolved package
+                // (`REZ_ANYIO_BASE`, `REZ_ARCH_ROOT`, `REZ_CONTEXT_FILE`, `REZ_EXE`, ...),
+                // so warning here fires dozens of times for every nested invocation and
+                // drowns the real config-file warnings. Unknown keys in a *config file*
+                // are still reported (`unknown_keys`).
+                let _ = (other, value);
                 Ok(())
             }
         }
