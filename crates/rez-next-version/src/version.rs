@@ -422,54 +422,19 @@ impl Version {
             }
         }
 
-        // If all compared tokens are equal, check extra tokens
-        // Rez semantics: trailing zeros are implicit
-        // - 2 == 2.0.0 (extra tokens are all "0")
-        // - 1.0.1 > 1.0 (shorter has implicit Z+ which is > any digit)
-        // - 1.0 > 1.0.alpha (release > pre-release)
-        if tokens1.len() < tokens2.len() {
-            // tokens1 is shorter, tokens2 has extra tokens
-            let extra_tokens = &tokens2[tokens1.len()..];
-            if extra_tokens.iter().all(|t| t == "0") {
-                // Trailing zeros implicit → equal
-                Ordering::Equal
-            } else {
-                // Check first extra token
-                let first_extra = &tokens2[tokens1.len()];
-                if first_extra.chars().all(|c| c.is_ascii_digit()) {
-                    // Extra token is numeric and non-zero
-                    // Shorter has implicit Z+ which is > any digit
-                    Ordering::Greater
-                } else {
-                    // Extra token is alpha → tokens2 is pre-release
-                    // Release (tokens1) > pre-release (tokens2)
-                    Ordering::Greater
-                }
-            }
-        } else if tokens2.len() < tokens1.len() {
-            // tokens2 is shorter, tokens1 has extra tokens
-            let extra_tokens = &tokens1[tokens2.len()..];
-            if extra_tokens.iter().all(|t| t == "0") {
-                // Trailing zeros implicit → equal
-                Ordering::Equal
-            } else {
-                // Check first extra token
-                let first_extra = &tokens1[tokens2.len()];
-                if first_extra.chars().all(|c| c.is_ascii_digit()) {
-                    // Extra token is numeric and non-zero
-                    // tokens2 has implicit Z+ which is > any digit
-                    // So tokens2 > tokens1, meaning tokens1 < tokens2
-                    Ordering::Less
-                } else {
-                    // Extra token is alpha → tokens1 is pre-release
-                    // tokens2 is release, Release > pre-release
-                    // So tokens2 > tokens1, meaning tokens1 < tokens2
-                    Ordering::Less
-                }
-            }
-        } else {
-            Ordering::Equal
-        }
+        // If all compared tokens are equal, the remaining length decides.
+        //
+        // rez compares `Version.tokens` as a plain Python list
+        // (rez/version/_version.py:403-409 -> `self.tokens < other.tokens`), so the
+        // prefix rule applies: when one version is a prefix of the other, the
+        // SHORTER one is less. That gives, and is what rez actually resolves with:
+        //   2.46.5 < 2.46.5.1   (else `>=2.46.5,<2.46.5.1` could never match)
+        //   1.0    < 1.0.0      (1.0 != 1.0.0 in rez)
+        //   1.0    < 1.0.alpha
+        //
+        // No trailing-zero folding, no "implicit Z+" rule: both were invented here
+        // and contradict rez.
+        tokens1.len().cmp(&tokens2.len())
     }
 }
 
@@ -595,17 +560,17 @@ mod tests {
 
     #[test]
     fn test_version_prerelease_comparison() {
-        // Test that release versions are greater than pre-release versions
+        // rez compares token lists with Python list semantics, so a token list that is
+        // a prefix of another is SMALLER: "2" < "2.alpha1".
+        // (rez/tests/test_version.py:142-152 orders 2 < 2.alpha1 < 2.alpha2 < 2.beta)
         let release = Version::parse("2").unwrap();
         let prerelease = Version::parse("2.alpha1").unwrap();
 
-        // "2" should be greater than "2.alpha1"
-        assert_eq!(release.cmp(&prerelease), Ordering::Greater);
-        assert_eq!(prerelease.cmp(&release), Ordering::Less);
+        assert_eq!(release.cmp(&prerelease), Ordering::Less);
+        assert_eq!(prerelease.cmp(&release), Ordering::Greater);
 
-        // Test with comparison operators
-        assert!(release >= prerelease); // "2" < "2.alpha1" should be false
-        assert!(prerelease < release); // "2.alpha1" < "2" should be true
+        assert!(release < prerelease);
+        assert!(prerelease > release);
     }
 
     #[test]
@@ -655,7 +620,8 @@ mod tests {
 
     #[test]
     fn test_prerelease_alpha_beta_rc_ordering() {
-        // Standard prerelease ordering: alpha < beta < rc < release
+        // Labels sort lexicographically (alpha < beta < rc), and every label sits
+        // ABOVE the bare release because rez uses token-list prefix ordering.
         let alpha = Version::parse("1.0.alpha").unwrap();
         let beta = Version::parse("1.0.beta").unwrap();
         let rc = Version::parse("1.0.rc").unwrap();
@@ -663,8 +629,8 @@ mod tests {
 
         assert!(alpha < beta, "alpha should be less than beta");
         assert!(beta < rc, "beta should be less than rc");
-        assert!(rc < release, "rc should be less than release");
-        assert!(alpha < release, "alpha should be less than release");
+        assert!(release < rc, "bare release is the shortest token list");
+        assert!(release < alpha, "bare release is the shortest token list");
     }
 
     #[test]
@@ -689,11 +655,12 @@ mod tests {
         let snapshot = Version::parse("1.0.snapshot").unwrap();
         let release = Version::parse("1.0").unwrap();
 
-        // All prerelease variants are less than the base release (shorter = greater in rez)
-        assert!(dev < release, "1.0.dev < 1.0");
-        assert!(alpha < release, "1.0.alpha < 1.0");
-        assert!(pre < release, "1.0.pre < 1.0");
-        assert!(snapshot < release, "1.0.snapshot < 1.0");
+        // All prerelease variants sort ABOVE the bare release: the release token list
+        // is a prefix of theirs, and rez's prefix rule makes the shorter one smaller.
+        assert!(release < dev, "1.0 < 1.0.dev");
+        assert!(release < alpha, "1.0 < 1.0.alpha");
+        assert!(release < pre, "1.0 < 1.0.pre");
+        assert!(release < snapshot, "1.0 < 1.0.snapshot");
 
         // Lexicographic order among prerelease labels
         assert!(alpha < dev, "alpha < dev (a < d)");
@@ -717,7 +684,7 @@ mod tests {
         let v_stable = Version::parse("2.0.0").unwrap();
 
         assert!(v_alpha < v_beta, "2.0.0-alpha < 2.0.0-beta");
-        assert!(v_beta < v_stable, "2.0.0-beta < 2.0.0");
+        assert!(v_stable < v_beta, "2.0.0 < 2.0.0-beta (prefix rule)");
         assert!(v_alpha.is_prerelease());
         assert!(v_beta.is_prerelease());
         assert!(!v_stable.is_prerelease());
@@ -730,8 +697,8 @@ mod tests {
         let stable = Version::parse("3.0").unwrap();
         let rc2 = Version::parse("3.0.rc2").unwrap();
 
-        assert!(rc1 < stable, "rc1 < stable 3.0");
-        assert!(rc2 < stable, "rc2 < stable 3.0");
+        assert!(stable < rc1, "3.0 < 3.0.rc1 (prefix rule)");
+        assert!(stable < rc2, "3.0 < 3.0.rc2 (prefix rule)");
         assert!(rc1 < rc2, "rc1 < rc2");
     }
 

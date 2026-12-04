@@ -59,26 +59,20 @@ mod tests {
     }
 
     #[test]
-    fn test_rez_shorter_is_greater() {
-        // In rez, trailing zeros are implicit: 1.0 == 1.0.0 == 1.0.0.0
-        // Shorter is greater only when longer version has non-zero suffix
-        assert!(
-            v("1.0") == v("1.0.0"),
-            "1.0 should equal 1.0.0 (trailing zeros implicit)"
-        );
-        assert!(
-            v("2.0") == v("2.0.0"),
-            "2.0 should equal 2.0.0 (trailing zeros implicit)"
-        );
-        // Shorter is greater when longer version has alpha suffix (pre-release)
-        assert!(
-            v("1.0") > v("1.0.alpha"),
-            "1.0 should be greater than 1.0.alpha (release > pre-release)"
-        );
-        assert!(
-            v("1.0") > v("1.0.beta1"),
-            "1.0 should be greater than 1.0.beta1 (release > pre-release)"
-        );
+    fn test_rez_prefix_rule() {
+        // rez compares token lists as plain Python lists, so a shorter list that is a
+        // prefix of a longer one is SMALLER. No trailing-zero folding.
+        // Ground truth: rez/tests/test_version.py:142-152
+        //   ascending = ["", "0.0.0", "1", "2", "2.alpha1", "2.alpha2", "2.beta",
+        //                "2.0", "2.0.8.8", "2.1", "2.1.0"]
+        assert!(v("1.0") < v("1.0.0"), "1.0 < 1.0.0 (no trailing-zero folding)");
+        assert!(v("2.1") < v("2.1.0"), "2.1 < 2.1.0 (rez orders it this way)");
+        assert!(v("1.0") < v("1.0.alpha"), "1.0 < 1.0.alpha");
+        assert!(v("1.0") < v("1.0.beta1"), "1.0 < 1.0.beta1");
+        // Numeric beats alphabetic at the SAME position.
+        assert!(v("2.0") > v("2.beta"), "2.0 > 2.beta (numeric > alpha)");
+        // The case that breaks real package solving: >=2.46.5,<2.46.5.1 must accept 2.46.5
+        assert!(v("2.46.5") < v("2.46.5.1"), "2.46.5 < 2.46.5.1");
     }
 
     #[test]
