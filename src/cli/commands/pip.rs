@@ -219,18 +219,28 @@ fn install_pip_package(
     if args.verbose > 1 {
         cmd.arg("-v");
     } else if args.verbose == 0 {
-        cmd.arg("-q");
+        // Do NOT pass `-q` here. Quiet mode also hides pip's progress bars and the
+        // "Downloading ..." lines, and a multi-hundred-MB wheel then looks like a dead
+        // console with no feedback at all (2026-12-05: `rez pip watchdog` printed only
+        // "Installing 1 package(s)" and nothing until it finished).
+        // `--progress-bar on` is explicit because pip degrades to a plain line-per-file
+        // display whenever it thinks the output is not a TTY, and it guesses wrong when
+        // the stream is inherited through eos/cmd.
+        cmd.args(["--progress-bar", "on"]);
     }
 
-    let output = cmd
-        .output()
+    // Stream instead of capturing: `output()` buffers the entire run, so nothing reaches
+    // the user until pip exits. Inherited stdio lets pip draw its own percent / bytes / ETA
+    // bars. The failure text is still captured separately below when the exit code is non-zero.
+    let status = cmd
+        .status()
         .map_err(|e| RezCoreError::ExecutionError(format!("Failed to run pip: {}", e)))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    if !status.success() {
         return Err(RezCoreError::ExecutionError(format!(
-            "pip install failed for '{}': {}",
-            spec, stderr
+            "pip install failed for '{}' (exit code {})",
+            spec,
+            status.code().unwrap_or(-1)
         )));
     }
 
@@ -933,12 +943,21 @@ fn install_staged(
         let info = &installed[0];
         let alone = tempfile::TempDir::new().map_err(RezCoreError::Io)?;
         let spec = format!("{}=={}", info.name, info.version);
+        eprintln!("  ... staging {}", spec);
         install_pip_package(&spec, python_exe, alone.path(), &no_deps_args(args))?;
         return Ok(vec![(info.clone(), alone)]);
     }
 
     let jobs = jobs_limit().min(installed.len());
     let isolated = no_deps_args(args);
+
+    // Say what is happening: each of these is a full pip process against the network, so on
+    // a cold cache this phase is minutes of silence otherwise (2026-12-05).
+    println!(
+        "  Staging {} package(s) into separate payload trees ({} at a time)...",
+        installed.len(),
+        jobs
+    );
 
     // Results land in a fixed-size slot vector so ordering is preserved without sorting.
     let slots: Vec<Mutex<Option<RezCoreResult<tempfile::TempDir>>>> =
@@ -961,6 +980,7 @@ fn install_staged(
                     };
                     let info = &installed[index];
                     let spec = format!("{}=={}", info.name, info.version);
+                    eprintln!("  ... staging {}", spec);
                     let outcome = tempfile::TempDir::new()
                         .map_err(RezCoreError::Io)
                         .and_then(|dir| {
